@@ -151,7 +151,62 @@ def embed_mesh_isomap(vertices, faces, values, exponent=0.5, n_components=2,
     return embedding
 
 
- 
+def find_uv_edge_crossings(uv, faces):
+    """
+    Self-intersection check of a mesh embedded in 2D.
+
+    Finds pairs of mesh edges that cross each other in the uv plane. Edges
+    that share a vertex are skipped, since they always touch. In a valid
+    planar embedding no such pair exists, so any hit means that parts of
+    the embedded mesh overlap. This complements the per-triangle signed-area
+    (flip) check, which cannot see overlaps between distant triangles.
+
+    Only proper crossings are reported; edges that merely touch or are
+    collinear are not.
+
+    Parameters:
+        uv: (n, 2) embedded vertex positions
+        faces: (m, 3) triangle indices
+
+    Returns:
+        crossings: (k, 2, 2) vertex indices of the k crossing edge pairs,
+                   crossings[i, 0] and crossings[i, 1] being the two edges
+    """
+    uv = np.asarray(uv, dtype=np.float64)
+    faces = np.asarray(faces, dtype=np.int64)
+
+    edges = np.sort(np.vstack([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1)
+    edges = np.unique(edges, axis=0)
+
+    # Sort by the left end in u so each edge is only tested against edges
+    # that start before it ends.
+    u_min = uv[edges, 0].min(axis=1)
+    order = np.argsort(u_min)
+    edges, u_min = edges[order], u_min[order]
+    u_max = uv[edges, 0].max(axis=1)
+    last = np.searchsorted(u_min, u_max, side='right')
+
+    p1, p2 = uv[edges[:, 0]], uv[edges[:, 1]]
+
+    def side(a, b, c):
+        return ((b[..., 0] - a[..., 0]) * (c[..., 1] - a[..., 1])
+                - (b[..., 1] - a[..., 1]) * (c[..., 0] - a[..., 0]))
+
+    crossings = []
+    for i in range(len(edges) - 1):
+        j = np.arange(i + 1, last[i])
+        if j.size == 0:
+            continue
+        shared = (edges[j] == edges[i, 0]).any(axis=1) | (edges[j] == edges[i, 1]).any(axis=1)
+        d1 = side(p1[i], p2[i], p1[j])
+        d2 = side(p1[i], p2[i], p2[j])
+        d3 = side(p1[j], p2[j], p1[i])
+        d4 = side(p1[j], p2[j], p2[i])
+        hit = (d1 * d2 < 0) & (d3 * d4 < 0) & ~shared
+        for k in j[hit]:
+            crossings.append((edges[i], edges[k]))
+
+    return np.asarray(crossings, dtype=np.int64).reshape(-1, 2, 2)
 
 
 class MeshMapper:
