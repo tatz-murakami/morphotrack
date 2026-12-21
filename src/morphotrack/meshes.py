@@ -3,6 +3,7 @@ from scipy.spatial import KDTree, cKDTree
 import scipy.sparse as sp
 from scipy.sparse.csgraph import shortest_path
 from sklearn.manifold import MDS
+from matplotlib.tri import Triangulation
 import trimesh
 import pyvista as pv
 import pyacvd
@@ -207,6 +208,112 @@ def find_uv_edge_crossings(uv, faces):
             crossings.append((edges[i], edges[k]))
 
     return np.asarray(crossings, dtype=np.int64).reshape(-1, 2, 2)
+
+
+def find_invalid_uv_faces(uv, faces):
+    """
+    Faces that prevent a mesh embedded in 2D from being a valid planar
+    triangulation.
+
+    A face is invalid if it is flipped (wound opposite to the majority of
+    the faces, or degenerate), or if, once the flipped faces are set aside,
+    one of its edges still crosses the edge of another face.
+
+    Parameters:
+        uv: (n, 2) embedded vertex positions
+        faces: (m, 3) triangle indices
+
+    Returns:
+        invalid: (m,) bool mask of the faces to leave out
+    """
+    uv = np.asarray(uv, dtype=np.float64)
+    faces = np.asarray(faces, dtype=np.int64)
+    n_vertices = len(uv)
+
+    v0, v1, v2 = (uv[faces[:, k]] for k in range(3))
+    area = 0.5 * ((v1[:, 0] - v0[:, 0]) * (v2[:, 1] - v0[:, 1])
+                  - (v2[:, 0] - v0[:, 0]) * (v1[:, 1] - v0[:, 1]))
+    if (area < 0).sum() > (area > 0).sum():
+        area = -area
+    invalid = area <= 0
+
+    # Each edge as a single integer, to match faces against crossing edges.
+    face_edges = np.sort(np.stack([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]], axis=1), axis=2)
+    face_edge_key = face_edges[..., 0] * n_vertices + face_edges[..., 1]     # (m, 3)
+
+    while True:
+        crossings = find_uv_edge_crossings(uv, faces[~invalid])
+        if len(crossings) == 0:
+            break
+        cross_key = np.unique(crossings[..., 0] * n_vertices + crossings[..., 1])
+        invalid |= ~invalid & np.isin(face_edge_key, cross_key).any(axis=1)
+
+    return invalid
+
+
+def locate_in_uv_mesh(uv, faces, query_uv, invalid=None):
+    """
+    Find the face of a mesh embedded in 2D that contains each query point,
+    and the barycentric weights of the point on the vertices of that face.
+
+    Parameters:
+        uv: (n, 2) embedded vertex positions
+        faces: (m, 3) triangle indices
+        query_uv: (k, 2) points to locate
+        invalid: (m,) bool mask of faces to leave out, see find_invalid_uv_faces.
+                 The remaining faces must not overlap.
+
+    Returns:
+        face_id: (k,) index of the containing face, -1 if there is none
+        weights: (k, 3) barycentric weights on faces[face_id], NaN if no face
+    """
+    uv = np.asarray(uv, dtype=np.float64)
+    faces = np.asarray(faces, dtype=np.int64)
+    query_uv = np.asarray(query_uv, dtype=np.float64)
+
+    tri = Triangulation(uv[:, 0], uv[:, 1], triangles=faces, mask=invalid)
+    face_id = np.asarray(tri.get_trifinder()(query_uv[:, 0], query_uv[:, 1]), dtype=np.int64)
+    found = face_id >= 0
+
+    v0, v1, v2 = (uv[faces[face_id[found], k]] for k in range(3))
+    e1, e2, ep = v1 - v0, v2 - v0, query_uv[found] - v0
+    d11, d12, d22 = (e1 * e1).sum(1), (e1 * e2).sum(1), (e2 * e2).sum(1)
+    d1p, d2p = (ep * e1).sum(1), (ep * e2).sum(1)
+    denom = d11 * d22 - d12 * d12
+    w1 = (d22 * d1p - d12 * d2p) / denom
+    w2 = (d11 * d2p - d12 * d1p) / denom
+
+    weights = np.full((len(query_uv), 3), np.nan)
+    weights[found] = np.stack([1.0 - w1 - w2, w1, w2], axis=1)
+    return face_id, weights
+
+
+def accumulate_on_vertices(faces, face_id, weights, bin_idx, n_bins, n_vertices):
+    """
+    Histogram of points over mesh vertices and bins.
+
+    Each point contributes a total of 1 to its bin, shared between the three
+    vertices of its face according to its barycentric weights.
+
+    Parameters:
+        faces: (m, 3) triangle indices
+        face_id: (k,) face of each point, -1 for points to skip
+        weights: (k, 3) barycentric weights of each point on its face
+        bin_idx: (k,) bin of each point
+        n_bins: number of bins
+        n_vertices: number of mesh vertices
+
+    Returns:
+        hist: (n_bins, n_vertices) array
+    """
+    faces = np.asarray(faces, dtype=np.int64)
+    found = face_id >= 0
+    vertex_ids = faces[face_id[found]]
+
+    hist = np.zeros((n_bins, n_vertices), dtype=np.float64)
+    for k in range(3):
+        np.add.at(hist, (bin_idx[found], vertex_ids[:, k]), weights[found, k])
+    return hist
 
 
 class MeshMapper:
