@@ -55,13 +55,40 @@ def approx_zero_torsion_loss(v_field, points, epsilon=1e-3):
     return triple.pow(2).mean()
 
 
-def dirichlet_energy(net, X):
-    """Monte-Carlo estimate of ∫|∇φ|² over interior samples X. (Deep Ritz.)"""
+def summed_output_gradient_energy(net, X):
+    """Monte-Carlo estimate of ∫|∇(Σ_i f_i)|², where f_i are the outputs of net.
+
+    Formerly named ``dirichlet_energy``. The outputs are summed before
+    differentiating, so this equals the Dirichlet energy only when net has a
+    single (scalar) output. For a vector output it penalises the gradient of
+    the component sum, e.g. it is zero for the field (x, -x, 1). Kept to
+    reproduce earlier results; use ``dirichlet_energy`` for new work.
+    """
     Xg  = X.detach().requires_grad_(True)
     phi = net(Xg).squeeze(-1)
     grad_phi = torch.autograd.grad(
         phi.sum(), Xg, create_graph=True, retain_graph=True
     )[0]                                                   # (N, 3)
     return grad_phi.pow(2).sum(dim=-1).mean()
+
+
+def dirichlet_energy(net, X):
+    """Monte-Carlo estimate of the Dirichlet energy ∫ Σ_i |∇f_i|² over samples X.
+
+    f_i are the outputs of net, so the integrand is the squared Frobenius norm
+    of the Jacobian. For a scalar output this is ∫|∇φ|² (Deep Ritz, E & Yu
+    2018); for a vector output it is the sum of the per-component energies.
+    """
+    Xg  = X.detach().requires_grad_(True)
+    out = net(Xg)
+    if out.dim() == 1:
+        out = out.unsqueeze(-1)                            # (N, 1)
+    energy = 0.0
+    for i in range(out.shape[1]):
+        grad_i = torch.autograd.grad(
+            out[:, i].sum(), Xg, create_graph=True, retain_graph=True
+        )[0]                                               # (N, 3)
+        energy = energy + grad_i.pow(2).sum(dim=-1)
+    return energy.mean()
     
 
